@@ -67,7 +67,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         ble.onDisconnected = { log("desconectada") }
-        if (store.tokens != null) uploadPending(silent = true)
+        if (store.tokens != null && store.autoUpload) uploadPending(silent = true)
     }
 
     private fun log(s: String) {
@@ -205,7 +205,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 log("login: ${e.message}"); toast(e.message ?: "No se pudo iniciar sesión"); false
             }
             withContext(Dispatchers.Main) { done(ok) }
-            if (ok) uploadPending(silent = true)
+            if (ok && store.autoUpload) uploadPending(silent = true)
         }
     }
 
@@ -214,7 +214,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val t = GarminTokens.fromJson(json) ?: run { toast("Eso no parece un garmin_tokens.json"); return false }
         garmin.setTokens(t)
         viewModelScope.launch(Dispatchers.IO) {
-            try { fetchName(); toast("Sesión importada ✔"); uploadPending(silent = true) }
+            try { fetchName(); toast("Sesión importada ✔"); if (store.autoUpload) uploadPending(silent = true) }
             catch (e: Exception) { toast("La sesión importada no vale: ${e.message}"); garmin.logout() }
         }
         return true
