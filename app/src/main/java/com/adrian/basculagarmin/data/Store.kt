@@ -71,6 +71,11 @@ class Store(context: Context) {
         get() = if (p.contains("uid")) p.getLong("uid", 0) else null
         set(v) { p.edit().apply { if (v == null) remove("uid") else putLong("uid", v) }.apply() }
 
+    /** Código de consentimiento del usuario en básculas SBF76/SBF77 (0..9999). */
+    var scalePin: Int?
+        get() = if (p.contains("pin")) p.getInt("pin", 0) else null
+        set(v) { p.edit().apply { if (v == null) remove("pin") else putInt("pin", v) }.apply() }
+
     var autoUpload: Boolean
         get() = p.getBoolean("auto", true)
         set(v) { p.edit().putBoolean("auto", v).apply() }

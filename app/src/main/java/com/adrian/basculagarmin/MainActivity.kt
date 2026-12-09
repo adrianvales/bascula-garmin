@@ -78,6 +78,14 @@ class MainActivity : ComponentActivity() {
                 fun startWeigh() {
                     val ad = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
                     if (ad == null) { vm.weighError("Este móvil no tiene Bluetooth"); return }
+                    if (Build.VERSION.SDK_INT in 28..30) {
+                        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+                        if (!lm.isLocationEnabled) {
+                            vm.weighError("Activa la ubicación: en este Android hace falta para buscar Bluetooth")
+                            try { ctx.startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)) } catch (_: Exception) {}
+                            return
+                        }
+                    }
                     if (!ad.isEnabled) {
                         try { enableBt.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
                         catch (e: SecurityException) { vm.weighError("Activa el Bluetooth") }
@@ -133,6 +141,7 @@ class MainActivity : ComponentActivity() {
                                 onToggle = vm::toggleUploaded,
                                 onDelete = vm::deleteMeasurement,
                                 onPick = vm::pickUser,
+                                onPin = vm::answerPin,
                                 onOpenSettings = { screen = Screen.SETTINGS },
                             )
                             Screen.SETTINGS -> SettingsScreen(

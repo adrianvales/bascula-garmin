@@ -32,17 +32,16 @@ import kotlin.coroutines.resume
 class ScaleException(message: String) : Exception(message)
 
 /**
- * Conexión GATT con la báscula. Serializa las escrituras (Android solo admite
- * una operación GATT a la vez), responde solo a los ACK que pide la báscula y
- * deja esperar marcos concretos con [waitFor] / [collect].
+ * Conexión GATT genérica con la báscula. Serializa las operaciones (Android
+ * solo admite una a la vez) y deja esperar notificaciones concretas.
  */
 @SuppressLint("MissingPermission")
 class ScaleBle(private val context: Context, private val log: (String) -> Unit) {
     companion object {
-        val SERVICE: UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
-        val CHAR: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
-        val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        private val NAME_HINTS = listOf("sbf", "sanitas", "aicdscale", "bf700", "bf710", "bf800", "libra")
+        val CCCD: UUID = uuid16(0x2902)
+        /** Servicios por los que reconocemos una báscula aunque no anuncie nombre. */
+        val SCALE_SERVICES = listOf(uuid16(0xFFE0), uuid16(0x181D), uuid16(0x181B), uuid16(0x181C))
+        private val NAME_HINTS = listOf("sbf", "sanitas", "aicdscale", "bf7", "bf8", "bf9", "bf6", "bf5", "bf1", "libra")
         fun looksLikeScale(name: String?) = name != null && NAME_HINTS.any { name.lowercase().contains(it) }
     }
 
@@ -51,36 +50,47 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var gatt: BluetoothGatt? = null
-    private var chr: BluetoothGattCharacteristic? = null
     private val gattLock = Mutex()
     private var pendingOp: CompletableDeferred<Int>? = null
     private var connectDone: CompletableDeferred<Unit>? = null
+
     @Volatile
     var connected = false
         private set
+    var deviceName: String? = null
+        private set
 
-    var onLiveWeight: ((Double, Boolean) -> Unit)? = null
+    /** Se llama con cada notificación/indicación (característica, datos). */
+    val listeners = mutableListOf<(UUID, ByteArray) -> Unit>()
     var onDisconnected: (() -> Unit)? = null
 
-    private class Waiter(val pred: (ByteArray) -> Boolean, val onFrame: (ByteArray) -> Boolean, val onError: (Throwable) -> Unit)
+    private class Waiter(val pred: (UUID, ByteArray) -> Boolean, val onFrame: (UUID, ByteArray) -> Boolean, val onError: (Throwable) -> Unit)
     private val waiters = mutableListOf<Waiter>()
 
     // ------------------------------------------------------------------ escaneo
 
     /** Busca la báscula (hay que pisarla para que se despierte). */
     suspend fun scan(knownAddress: String?, timeoutMs: Long = 25_000): BluetoothDevice {
-        val scanner = adapter?.bluetoothLeScanner ?: throw ScaleException("Bluetooth apagado")
+        val ad = adapter ?: throw ScaleException("Este móvil no tiene Bluetooth")
+        val scanner = ad.bluetoothLeScanner ?: throw ScaleException("Bluetooth apagado")
+        val bondedScales = try {
+            ad.bondedDevices.filter { looksLikeScale(it.name) }.map { it.address }.toSet()
+        } catch (e: Exception) { emptySet() }
+        if (bondedScales.isNotEmpty()) log("emparejadas en el sistema: $bondedScales")
         return try {
             withTimeout(timeoutMs) {
                 suspendCancellableCoroutine { cont ->
                     val cb = object : ScanCallback() {
                         override fun onScanResult(callbackType: Int, result: ScanResult) {
                             val dev = result.device
-                            val name = result.scanRecord?.deviceName ?: dev.name
-                            val hasService = result.scanRecord?.serviceUuids?.contains(ParcelUuid(SERVICE)) == true
-                            val match = if (knownAddress != null) dev.address == knownAddress else looksLikeScale(name) || hasService
+                            val name = result.scanRecord?.deviceName ?: try { dev.name } catch (e: Exception) { null }
+                            val uuids = result.scanRecord?.serviceUuids.orEmpty()
+                            val hasService = SCALE_SERVICES.any { uuids.contains(ParcelUuid(it)) }
+                            val match = if (knownAddress != null) dev.address == knownAddress
+                            else looksLikeScale(name) || hasService || dev.address in bondedScales
                             if (match && cont.isActive) {
                                 log("encontrada: ${name ?: "?"} ${dev.address}")
+                                deviceName = name
                                 try { scanner.stopScan(this) } catch (_: Exception) {}
                                 cont.resume(dev)
                             }
@@ -95,7 +105,7 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
                 }
             }
         } catch (e: TimeoutCancellationException) {
-            throw ScaleException("No encuentro la báscula. Písala para que se encienda y vuelve a probar.")
+            throw ScaleException("No encuentro la báscula. Písala para que se encienda y vuelve a probar. Si HealthForYou está abierta en otro móvil o tablet, ciérrala.")
         }
     }
 
@@ -106,7 +116,7 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 log("GATT conectado")
                 connected = true
-                g.discoverServices()
+                scope.launch { delay(300); g.discoverServices() }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 log("desconectada (estado $status)")
                 val wasConnected = connected
@@ -121,12 +131,7 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            val c = g.getService(SERVICE)?.getCharacteristic(CHAR)
-            if (c == null) {
-                connectDone?.completeExceptionally(ScaleException("Este aparato no tiene el servicio de la báscula (FFE0)"))
-                return
-            }
-            chr = c
+            log("servicios: " + g.services.joinToString { s -> short(s.uuid) })
             connectDone?.complete(Unit)
         }
 
@@ -140,37 +145,45 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
 
         @Deprecated("API < 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            if (Build.VERSION.SDK_INT < 33) @Suppress("DEPRECATION") c.value?.let { onFrame(it.copyOf()) }
+            if (Build.VERSION.SDK_INT < 33) @Suppress("DEPRECATION") c.value?.let { onFrame(c.uuid, it.copyOf()) }
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            if (Build.VERSION.SDK_INT >= 33) onFrame(value.copyOf())
+            if (Build.VERSION.SDK_INT >= 33) onFrame(c.uuid, value.copyOf())
         }
     }
 
     suspend fun connect(device: BluetoothDevice) {
         val done = CompletableDeferred<Unit>()
         connectDone = done
+        if (deviceName == null) deviceName = try { device.name } catch (e: Exception) { null }
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         try {
-            withTimeout(15_000) { done.await() }
+            withTimeout(20_000) { done.await() }
         } catch (e: TimeoutCancellationException) {
             disconnect()
             throw ScaleException("La báscula no responde. Písala otra vez y reintenta.")
         }
-        // Activar notificaciones
+    }
+
+    fun hasService(svc: UUID): Boolean = gatt?.getService(svc) != null
+    private fun chr(svc: UUID, c: UUID): BluetoothGattCharacteristic? = gatt?.getService(svc)?.getCharacteristic(c)
+    fun hasChar(svc: UUID, c: UUID): Boolean = chr(svc, c) != null
+
+    /** Activa notificaciones o indicaciones. Devuelve false si la característica no existe. */
+    suspend fun enableNotify(svc: UUID, c: UUID): Boolean {
         val g = gatt ?: throw ScaleException("Conexión perdida")
-        val c = chr ?: throw ScaleException("Característica no encontrada")
-        g.setCharacteristicNotification(c, true)
-        val desc = c.getDescriptor(CCCD) ?: throw ScaleException("La báscula no admite notificaciones")
-        val value = if (c.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 &&
-            c.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0)
+        val ch = chr(svc, c) ?: return false
+        g.setCharacteristicNotification(ch, true)
+        val desc = ch.getDescriptor(CCCD) ?: return true
+        val value = if (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0 &&
+            ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0)
             BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-        gattOp("CCCD") {
+        gattOp("CCCD ${short(c)}") {
             if (Build.VERSION.SDK_INT >= 33) g.writeDescriptor(desc, value) == BluetoothGatt.GATT_SUCCESS
             else @Suppress("DEPRECATION") run { desc.value = value; g.writeDescriptor(desc) }
         }
-        delay(150)
+        return true
     }
 
     fun disconnect() {
@@ -193,36 +206,43 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
             delay(80) // el stack aún está ocupado; reintentar
         }
         if (!ok) throw ScaleException("No se pudo escribir ($what)")
-        val status = try { withTimeout(5_000) { op.await() } } catch (e: TimeoutCancellationException) {
+        val status = try { withTimeout(6_000) { op.await() } } catch (e: TimeoutCancellationException) {
             throw ScaleException("La báscula no confirmó ($what)")
         }
         if (status != BluetoothGatt.GATT_SUCCESS) throw ScaleException("Error GATT $status ($what)")
     }
 
-    suspend fun write(data: ByteArray) {
+    suspend fun write(svc: UUID, c: UUID, data: ByteArray) {
         val g = gatt ?: throw ScaleException("No conectada")
-        val c = chr ?: throw ScaleException("No conectada")
-        log("→ " + data.hex())
-        gattOp("%02x".format(data[1].toInt() and 0xFF)) {
-            if (Build.VERSION.SDK_INT >= 33)
-                g.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothGatt.GATT_SUCCESS
-            else @Suppress("DEPRECATION") run {
-                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                c.value = data
-                g.writeCharacteristic(c)
+        val ch = chr(svc, c) ?: throw ScaleException("La báscula no tiene ${short(c)}")
+        log("→ ${short(c)} " + data.hex())
+        val withResp = ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0
+        val type = if (withResp) BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT else BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        if (!withResp) {
+            gattLock.withLock {
+                if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(ch, data, type)
+                else @Suppress("DEPRECATION") run { ch.writeType = type; ch.value = data; g.writeCharacteristic(ch) }
+                delay(60)
             }
+            return
+        }
+        gattOp(short(c)) {
+            if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(ch, data, type) == BluetoothGatt.GATT_SUCCESS
+            else @Suppress("DEPRECATION") run { ch.writeType = type; ch.value = data; g.writeCharacteristic(ch) }
         }
     }
 
-    private fun onFrame(d: ByteArray) {
-        log("← " + d.hex())
-        if (Protocol.needsAck(d)) scope.launch { try { write(Protocol.ack(d)) } catch (e: Exception) { log("ACK: ${e.message}") } }
-        if (d.size >= 5 && Protocol.u8(d, 0) == Protocol.START && Protocol.u8(d, 1) == Protocol.WEIGHT)
-            onLiveWeight?.invoke(Protocol.be16(d, 3) * 0.05, Protocol.u8(d, 2) == 0)
+    /** Escritura que puede fallar sin parar la sesión (datos opcionales). */
+    suspend fun tryWrite(svc: UUID, c: UUID, data: ByteArray): Boolean = try {
+        if (!hasChar(svc, c)) false else { write(svc, c, data); true }
+    } catch (e: ScaleException) { log("aviso: ${e.message}"); false }
+
+    private fun onFrame(c: UUID, d: ByteArray) {
+        log("← ${short(c)} " + d.hex())
+        listeners.toList().forEach { try { it(c, d) } catch (e: Exception) { log("listener: ${e.message}") } }
         val snapshot = synchronized(waiters) { waiters.toList() }
-        for (w in snapshot) if (w.pred(d)) {
-            val finished = w.onFrame(d)
-            if (finished) synchronized(waiters) { waiters.remove(w) }
+        for (w in snapshot) if (w.pred(c, d)) {
+            if (w.onFrame(c, d)) synchronized(waiters) { waiters.remove(w) }
         }
     }
 
@@ -234,21 +254,21 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
     private fun add(w: Waiter) = synchronized(waiters) { waiters.add(w) }
     private fun remove(w: Waiter) = synchronized(waiters) { waiters.remove(w) }
 
-    /** Prepara la espera de un marco ANTES de escribir, para no perderlo. */
-    fun expectFrame(pred: (ByteArray) -> Boolean): Pending<ByteArray> {
+    /** Prepara la espera de UNA notificación ANTES de escribir, para no perderla. */
+    fun expect(c: UUID, pred: (ByteArray) -> Boolean): Pending<ByteArray> {
         val d = CompletableDeferred<ByteArray>()
-        val w = Waiter(pred, { d.complete(it); true }, { d.completeExceptionally(it) })
+        val w = Waiter({ u, b -> u == c && pred(b) }, { _, b -> d.complete(b); true }, { d.completeExceptionally(it) })
         add(w)
         return Pending(d) { remove(w) }
     }
 
-    /** Recoge marcos multiparte de un comando hasta que parte actual == total. */
-    fun expectParts(cmd: Int): Pending<List<ByteArray>> {
+    /** Recoge notificaciones de una característica hasta que [isLast] diga que es la última. */
+    fun collect(c: UUID, accept: (ByteArray) -> Boolean, isLast: (ByteArray) -> Boolean): Pending<List<ByteArray>> {
         val d = CompletableDeferred<List<ByteArray>>()
         val frames = mutableListOf<ByteArray>()
-        val w = Waiter({ it.size >= 4 && Protocol.u8(it, 0) == Protocol.START && Protocol.u8(it, 1) == cmd }, {
-            frames += it
-            val done = Protocol.u8(it, 3) == Protocol.u8(it, 2)
+        val w = Waiter({ u, b -> u == c && accept(b) }, { _, b ->
+            frames += b
+            val done = isLast(b)
             if (done) d.complete(frames.toList())
             done
         }, { d.completeExceptionally(it) })
@@ -264,13 +284,5 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
         }
         fun cancel() = cancelFn()
     }
-
-    /** Escribe un comando y espera el ACK de la báscula para ese comando. */
-    suspend fun request(data: ByteArray, ackCmd: Int, timeoutMs: Long = 8_000): ByteArray {
-        val p = expectFrame { Protocol.isScaleAck(it, ackCmd) }
-        try { write(data) } catch (e: Exception) { p.cancel(); throw e }
-        return p.await(timeoutMs, "%02x".format(ackCmd))
-    }
 }
 
-fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xFF) }

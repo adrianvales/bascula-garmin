@@ -71,6 +71,7 @@ fun HomeScreen(
     onToggle: (Measurement) -> Unit,
     onDelete: (Measurement) -> Unit,
     onPick: (Protocol.RemoteUser?) -> Unit,
+    onPin: (Int?) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val pending = s.measurements.count { !it.uploaded }
@@ -102,16 +103,22 @@ fun HomeScreen(
         item { Spacer(Modifier.height(40.dp)) }
     }
 
+    s.pinFor?.let { PinDialog(it, onPin) }
+
     s.pickUsers?.let { users ->
         AlertDialog(
             onDismissRequest = {},
             title = { Text("¿Cuál eres tú?") },
             text = {
                 Column {
-                    Text("Usuarios guardados en la báscula:", color = Mute, fontSize = 14.sp)
+                    if (s.pickNeedsPin && users.isNotEmpty()) Text(
+                        "Para usar un usuario que ya existe hace falta su código de 4 cifras (lo puso HealthForYou). " +
+                            "Si no lo sabes, crea uno nuevo: es lo normal.", color = Mute, fontSize = 13.sp,
+                        modifier = Modifier.padding(bottom = 8.dp))
+                    Text(if (users.isEmpty()) "La báscula no tiene usuarios." else "Usuarios guardados en la báscula:", color = Mute, fontSize = 14.sp)
                     users.forEach { u ->
                         OutlinedButton(onClick = { onPick(u) }, Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                            Text("${u.name.ifBlank { "(sin nombre)" }} · nacido en ${u.year}")
+                            Text("${if (s.pickNeedsPin) "P${u.uid} · " else ""}${u.name.ifBlank { "(sin nombre)" }} · nacido en ${u.year}")
                         }
                     }
                     if (s.pickCanCreate) Button(onClick = { onPick(null) }, Modifier.fillMaxWidth().padding(top = 12.dp)) {
@@ -123,6 +130,27 @@ fun HomeScreen(
             dismissButton = { TextButton(onClick = onCancel) { Text("Cancelar") } },
         )
     }
+}
+
+@Composable
+private fun PinDialog(user: Protocol.RemoteUser, onPin: (Int?) -> Unit) {
+    var pin by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text("Código de P${user.uid} ${user.name}") },
+        text = {
+            Column {
+                Text("Es el código de 4 cifras de ese usuario en la báscula.", color = Mute, fontSize = 13.sp)
+                androidx.compose.material3.OutlinedTextField(
+                    pin, { pin = it.filter(Char::isDigit).take(4) }, Modifier.fillMaxWidth().padding(top = 8.dp),
+                    singleLine = true, label = { Text("Código") },
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword),
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = { onPin(pin.toIntOrNull()) }, enabled = pin.isNotEmpty()) { Text("Aceptar") } },
+        dismissButton = { TextButton(onClick = { onPin(null) }) { Text("Cancelar") } },
+    )
 }
 
 @Composable

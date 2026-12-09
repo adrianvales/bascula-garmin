@@ -3,6 +3,7 @@ package com.adrian.basculagarmin
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.adrian.basculagarmin.ble.LinkedUser
 import com.adrian.basculagarmin.ble.Protocol
 import com.adrian.basculagarmin.ble.ScaleBle
 import com.adrian.basculagarmin.ble.ScaleSession
@@ -36,6 +37,8 @@ data class UiState(
     val measurements: List<Measurement> = emptyList(),
     val pickUsers: List<Protocol.RemoteUser>? = null,
     val pickCanCreate: Boolean = false,
+    val pickNeedsPin: Boolean = false,
+    val pinFor: Protocol.RemoteUser? = null,
     val garminName: String? = null,
     val loggedIn: Boolean = false,
     val uploading: Boolean = false,
@@ -53,6 +56,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val ble = ScaleBle(app) { log(it) }
     private var sessionJob: Job? = null
     private var pickDeferred: CompletableDeferred<Protocol.RemoteUser?>? = null
+    private var pinDeferred: CompletableDeferred<Int?>? = null
     private val uploadLock = Mutex()
     private val logBuf = StringBuilder()
 
@@ -94,19 +98,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 override fun liveWeight(kg: Double, stable: Boolean) = _s.update {
                     it.copy(liveKg = kg, liveStable = stable, status = if (stable) "Midiendo composición… no te bajes" else "Pesando…")
                 }
-                override suspend fun pickUser(users: List<Protocol.RemoteUser>, canCreate: Boolean): Protocol.RemoteUser? {
+                override suspend fun pickUser(users: List<Protocol.RemoteUser>, canCreate: Boolean, needsPin: Boolean): Protocol.RemoteUser? {
                     val d = CompletableDeferred<Protocol.RemoteUser?>()
                     pickDeferred = d
-                    _s.update { it.copy(pickUsers = users, pickCanCreate = canCreate) }
+                    _s.update { it.copy(pickUsers = users, pickCanCreate = canCreate, pickNeedsPin = needsPin) }
                     return try { d.await() } finally { _s.update { it.copy(pickUsers = null) } }
+                }
+                override suspend fun askPin(user: Protocol.RemoteUser): Int? {
+                    val d = CompletableDeferred<Int?>()
+                    pinDeferred = d
+                    _s.update { it.copy(pinFor = user) }
+                    return try { d.await() } finally { _s.update { it.copy(pinFor = null) } }
                 }
             }
             try {
+                val known = store.remoteUid?.let { LinkedUser(it, store.scalePin) }
                 val res = ScaleSession(ble, ui) { log(it) }.run(
-                    store.scaleAddress, store.remoteUid, store.profile, store.deleteFromScale,
+                    store.scaleAddress, known, store.profile, store.deleteFromScale,
+                    onLinked = { l -> store.remoteUid = l.uid; store.scalePin = l.pin },
                 ) { m -> addMeasurement(m) }
                 store.scaleAddress = res.address
-                store.remoteUid = res.user.uid
                 val last = res.measurements.maxByOrNull { it.ts }
                 _s.update {
                     it.copy(phase = Phase.DONE, last = last, scaleKnown = true,
@@ -132,11 +143,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelWeigh() {
         pickDeferred?.cancel()
+        pinDeferred?.cancel()
         sessionJob?.cancel()
         ble.disconnect()
     }
 
     fun pickUser(u: Protocol.RemoteUser?) { pickDeferred?.complete(u) }
+    fun answerPin(pin: Int?) { pinDeferred?.complete(pin) }
 
     private fun addMeasurement(m: Measurement) {
         if (m.weight < 10) return
@@ -233,7 +246,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun saveProfile(p: Profile) { store.profile = p; _s.update { it.copy(profile = p) } }
     fun setAutoUpload(v: Boolean) { store.autoUpload = v; _s.update { it.copy(autoUpload = v) } }
     fun setDeleteFromScale(v: Boolean) { store.deleteFromScale = v; _s.update { it.copy(deleteFromScale = v) } }
-    fun forgetScale() { store.scaleAddress = null; store.remoteUid = null; _s.update { it.copy(scaleKnown = false) }; toast("Báscula y usuario olvidados") }
+    fun forgetScale() { store.scaleAddress = null; store.remoteUid = null; store.scalePin = null; _s.update { it.copy(scaleKnown = false) }; toast("Báscula y usuario olvidados") }
 
     override fun onCleared() { ble.close(); super.onCleared() }
 }

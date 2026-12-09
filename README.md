@@ -1,6 +1,6 @@
 # Báscula → Garmin
 
-App Android que lee la báscula **Silvercrest SBF75** (también Sanitas SBF70 / Beurer BF700-800) por Bluetooth, sin HealthForYou, y sube cada pesada a **Garmin Connect → Peso y composición corporal**, igual que una Index S2.
+App Android que lee las básculas **Silvercrest SBF76 / SBF77** (perfil Bluetooth estándar, como la Beurer BF950) y **SBF75** (Sanitas SBF70) por Bluetooth, sin HealthForYou, y sube cada pesada a **Garmin Connect → Peso y composición corporal**, igual que una Index S2.
 
 ## Instalar
 
