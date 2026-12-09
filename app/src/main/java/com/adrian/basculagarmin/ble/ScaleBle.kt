@@ -133,9 +133,10 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                log("GATT conectado")
+                log("GATT conectado (vínculo ${g.device.bondState})")
+                if (connected) return // callback repetido de la misma conexión
                 connected = true
-                scope.launch { delay(300); g.discoverServices() }
+                scope.launch { discover(g) }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                 log("desconectada (estado $status)")
                 val wasConnected = connected
@@ -150,8 +151,8 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            log("servicios: " + g.services.joinToString { s -> short(s.uuid) })
-            connectDone?.complete(Unit)
+            log("servicios ($status): " + g.services.joinToString { s -> short(s.uuid) })
+            if (g.services.isNotEmpty()) connectDone?.complete(Unit)
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
@@ -172,13 +173,38 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
         }
     }
 
+    /**
+     * Descubre servicios con reintentos. Con básculas emparejadas Android cifra
+     * el enlace justo al conectar y una búsqueda lanzada demasiado pronto se pierde.
+     */
+    private suspend fun discover(g: BluetoothGatt) {
+        val bonded = g.device.bondState == BluetoothDevice.BOND_BONDED
+        delay(if (bonded) 1_600 else 400)
+        try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Exception) {}
+        for (attempt in 1..4) {
+            if (connectDone?.isCompleted != false || !connected) return
+            if (attempt == 3) {
+                // Caché GATT de Android desfasada: forzar recarga (método oculto, puede no existir)
+                try {
+                    val ok = g.javaClass.getMethod("refresh").invoke(g) as? Boolean
+                    log("refresco de caché GATT: $ok"); delay(800)
+                } catch (e: Exception) { log("sin refresco de caché") }
+            }
+            val ok = try { g.discoverServices() } catch (e: Exception) { false }
+            log("buscando servicios (intento $attempt): $ok")
+            for (i in 0 until 50) { if (connectDone?.isCompleted != false) return; delay(100) }
+        }
+    }
+
     suspend fun connect(device: BluetoothDevice) {
         val done = CompletableDeferred<Unit>()
         connectDone = done
         if (deviceName == null) deviceName = try { device.name } catch (e: Exception) { null }
+        connected = false
+        gatt?.let { try { it.close() } catch (_: Exception) {} }
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
         try {
-            withTimeout(20_000) { done.await() }
+            withTimeout(35_000) { done.await() }
         } catch (e: TimeoutCancellationException) {
             disconnect()
             throw ScaleException("La báscula no responde. Písala otra vez y reintenta.")
