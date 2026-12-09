@@ -77,8 +77,22 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
             ad.bondedDevices.filter { looksLikeScale(it.name) }.map { it.address }.toSet()
         } catch (e: Exception) { emptySet() }
         if (bondedScales.isNotEmpty()) log("emparejadas en el sistema: $bondedScales")
+        // Si ya está conectada al móvil (sistema u otra app) no anuncia: usarla directamente.
+        val alreadyConnected = try {
+            manager.getConnectedDevices(BluetoothProfile.GATT)
+                .firstOrNull { (knownAddress != null && it.address == knownAddress) || looksLikeScale(it.name) || it.address in bondedScales }
+        } catch (e: Exception) { null }
+        if (alreadyConnected != null) {
+            log("ya conectada al sistema: ${alreadyConnected.name} ${alreadyConnected.address}")
+            deviceName = try { alreadyConnected.name } catch (e: Exception) { null }
+            return alreadyConnected
+        }
+        // Emparejada pero sin anunciarse: tras unos segundos de búsqueda, intentar conexión directa.
+        val fallback = try {
+            ad.bondedDevices.firstOrNull { (knownAddress != null && it.address == knownAddress) || it.address in bondedScales }
+        } catch (e: Exception) { null }
         return try {
-            withTimeout(timeoutMs) {
+            withTimeout(if (fallback != null) 8_000 else timeoutMs) {
                 suspendCancellableCoroutine { cont ->
                     val cb = object : ScanCallback() {
                         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -105,6 +119,11 @@ class ScaleBle(private val context: Context, private val log: (String) -> Unit) 
                 }
             }
         } catch (e: TimeoutCancellationException) {
+            if (fallback != null) {
+                log("no se anuncia; conexión directa a la emparejada ${fallback.address}")
+                deviceName = try { fallback.name } catch (e2: Exception) { null }
+                return fallback
+            }
             throw ScaleException("No encuentro la báscula. Písala para que se encienda y vuelve a probar. Si HealthForYou está abierta en otro móvil o tablet, ciérrala.")
         }
     }
